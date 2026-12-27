@@ -37,7 +37,8 @@ submission/
   rigorous_test.py       extended GPU stress suite (boundary shapes, dense decay, graphs)
   docs/                  one-page kernel notes, architecture notes, final presentation
   kaggle_gpu_test/       private Kaggle runner with the exact embedded source
-TECHNICAL_REPORT.md      research and technical document
+TECHNICAL_REPORT.md      research and technical document (Markdown)
+TECHNICAL_REPORT.pdf     two-page PDF version of the technical report
 gdnbench/                organiser benchmark, reference kernels and timing harness
 evaluate.py              official checker and timer
 data/                    development test set
@@ -60,7 +61,7 @@ The private Kaggle runner embeds the exact source reviewed here; rebuild it with
 
 ## Documentation
 
-- [Technical report](TECHNICAL_REPORT.md)
+- [Technical report (PDF)](TECHNICAL_REPORT.pdf) and [Markdown](TECHNICAL_REPORT.md)
 - [Kernel architecture notes](submission/docs/kernel-architecture.md)
 - [Final presentation](submission/docs/final-presentation.md)
 - One-page kernel descriptions: `submission/docs/conv1d_prefill.pdf`, `conv1d_decode.pdf`, `gdn_prefill.pdf`, `gdn_decode.pdf`, `gated_rmsnorm.pdf`, `backbone.pdf`
