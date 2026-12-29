@@ -1,88 +1,124 @@
-# Gated DeltaNet Kernel Challenge: Technical Report
+# Optimising Qwen3.5-0.8B on a Tesla T4
 
-**Project:** Optimising Qwen3.5-0.8B inference on GPU  
-**Submission:** IICPC Winter AI Hackathon 2026, GPU Optimisation Track  
-**Code:** `submission/solution.py`  
-**Measured on:** private Kaggle Tesla T4 run with the official `evaluate.py submission`
+IICPC Winter AI Hackathon 2026 · GPU Optimisation Track · [Two-page report](TECHNICAL_REPORT.pdf)
 
-## 1. Problem
+Both prefill benchmarks ask the model to read 4,096 tokens. One long prompt took 424.974 ms. Eight shorter prompts took 358.975 ms. The difference is almost exactly **66 ms**. Counting tokens alone misses something important about this model: how much work has to happen in order.
 
-Qwen3.5-0.8B has 24 layers: 18 Gated DeltaNet (GDN) linear-attention layers and 6 full-attention layers. A GDN layer keeps a fixed 128 by 128 fp32 state per head instead of a growing KV cache, and is built from five operations that the challenge scores separately: `conv1d_prefill`, `conv1d_decode`, `gdn_prefill`, `gdn_decode` and `gated_rmsnorm`.
+I kept all 24 layers and the full vocabulary output. In the 18 Gated DeltaNet (GDN) layers, I separated the work that can run independently for each block of 16 tokens from the work that needs the previous block’s state. During single-token decode, there’s no block of future tokens to prepare. Instead, I traded about 462 MiB of extra weight storage for smaller reads on each step.
 
-The submission has two parts. Part 1 replaces the five PyTorch reference functions with Triton kernels that must stay inside the published error limits; the convolution states must be exact copies. Part 2 replaces the whole backbone: it must match the base model's top-1 token on at least 98% of positions (tie-aware) with mean KL below 1e-2, and is then timed on prefill and decode scenarios against the baseline backbone.
+## What the evaluator timed
 
-Everything was developed on a CPU-only laptop for fallback and syntax checks, and evaluated on a Tesla T4 through a private Kaggle kernel running the unmodified `evaluate.py` and development test set (1,712 compared positions).
+I ran the [unmodified evaluator](evaluate.py) on a Kaggle Tesla T4 with PyTorch 2.11 and Triton 3.6. The baseline is the organisers’ eager PyTorch model with BF16 logits. My CUDA implementation uses FP16 projections and activations, FP32 recurrent state and selected INT8 weight copies. The comparison includes all these changes together.
 
-## 2. Part 1: the five kernels
-
-All five are written in Triton. They specialise to the model shapes that matter (head dimension 128, convolution width 4, 16 heads) and keep a generic or reference path for other shapes and for CPU inputs. Accumulation is fp32 unless noted.
-
-| Kernel | Design | Speedup | Cases |
-|---|---|---:|---:|
-| `conv1d_prefill` | 8×256 tile over (time, channels), fp32 causal taps with fused SiLU; the final time tile copies the exact last-K cache rows, so there is no separate state kernel. Accepts token-strided views. | 26.32× | 10/10 |
-| `conv1d_decode` | K=4 kernel with a coalesced `[256,4]` cache read/shift/append and fused SiLU; a generic per-channel kernel remains for K≠4. | 6.21× | 11/11 |
-| `gdn_prefill` | 16-token chunked WY/UT form: a prep kernel and a scan kernel (below). Small, non-128 or very large inputs use a fused recurrent fallback. | 3.32× | 10/10 |
-| `gdn_decode` | One program per value tile (`BLOCK_V` 64, or 128 for large batches) runs decay, delta update, output and the in-place state store in one pass. | 5.39× | 11/11 |
-| `gated_rmsnorm` | Single-row kernel for small inputs; 8-row 2D tile kernel for N ≥ 1024 and D ≤ 256, with fp32 reduction, weight and SiLU gate. | 8.76× | 16/16 |
-
-`gdn_prefill` took the most work. The prep kernel builds the causal decay matrix, the strictly lower-triangular WY system `A = (βk)kᵀ ⊙ decay`, and its inverse by three doubling steps, `(I−A)(I+A²)(I+A⁴)(I+A⁸)`. It also produces the chunk matrices `u`, `w`, the intra-chunk attention and the per-chunk decay scalar. The scan kernel then walks the chunks once, holding the state in registers; each program owns 32 value columns and splits the key dimension into two `[64,32]` fp32 fragments. Both fragments feed the same fp32 accumulator, and every tensor-core dot still accumulates in fp32.
-
-Two concrete problems showed up during testing. Computing the doubling inverse with fp16-rounded tensor-core dots lost too much accuracy on chunks with dense decay, so the inverse dots use fp32 IEEE precision (`input_precision="ieee"`). Separately, keeping a single `[128,32]` fp32 state fragment per program caused register spills; splitting it into two `[64,32]` fragments shortened the live dot operands and removed most of the spill cost. The chunked path is used for D=128, T≥64 and `B·H·T ≤ 400,000`; outside that, the fused sequential Triton kernel keeps results correct without the fp16 workspace.
-
-For `conv1d_decode`, values are moved by exact copy rather than arithmetic, which keeps the state update bit-exact. The 2D `[256,4]` block also removes the strided 2-byte gather pattern of the generic kernel.
-
-## 3. Part 2: the backbone
-
-The custom `Backbone` subclasses `SlotBackbone` and swaps in a `Qwen35` variant with the changes below.
-
-- **fp16 CUDA execution.** Weights and activations are converted once in `__init__` (untimed) to fp16 so the T4 tensor cores are used throughout. The GDN state stays fp32 and the convolution state stays in the input dtype. Logits are returned directly in fp16.
-- **Fused projections.** Projections that read the same input are concatenated into a single GEMM: GDN `qkv+z+b+a`, attention `q+k+v`, and MLP `gate+up`. The kernels consume the resulting strided views directly.
-- **Fused elementwise work.** Small Triton kernels handle residual add plus the next zero-centred RMSNorm (47 layer pairs), q/k RMSNorm with partial RoPE written straight into the KV cache slice, packed SiLU-multiply, GDN output gated RMSNorm read from the packed projection, and the attention output sigmoid gate. The final RMSNorm only processes the last position when returning next-token logits.
-- **Attention.** Prefill expands K/V across query groups and calls causal PyTorch SDPA, which selects the CUTLASS memory-efficient backend on T4. Decode reshapes queries to `[B, Hkv, G, 1, D]` and runs grouped matmuls, so the KV cache is never physically expanded.
-- **Single-vector int8 projections.** The vocabulary and MLP gate/up matrices get a second int8 copy, quantised symmetrically in groups of 32 with fp32 scales. A grouped GEMV kernel uses it whenever the input is a single vector (the common batch-1 decode case); batched inputs still use fp16 GEMMs. This adds about 462 MiB and reduces those weight reads from 2 to 1.125 bytes per element. It is the main change behind the batch-1 decode improvement (7.52 ms to 5.40 ms per step between the previous submission and this one), at the cost of one extra dev-set mismatch.
-- **CUDA graphs for decode.** A persistent cache buffer per `(batch, max_len, prompt_len)` key keeps tensor addresses fixed. After the kernels are warmed by one eager decode, the next prefill of a key captures per-step graphs, up to 128 steps and two cached configurations (four graph keys in total). Each replay copies the new token into a static buffer and returns logits from a shared fp16 buffer. Graph capture failure or steps past the captured range fall back to eager decode; growing the RoPE tables invalidates captured graphs.
-
-**End-to-end results** (run 39; run 40 repeated the same source):
-
-| Scenario | Baseline (ms) | Submission (ms) | Speedup |
+| Run 39 workload | Baseline | Optimised | Paired speedup |
 |---|---:|---:|---:|
-| prefill B=1, T=4096 | 3037.24 | 424.97 | 7.07× |
-| prefill B=8, T=512 | 2672.33 | 358.98 | 7.51× |
-| decode B=1, context 512 | 40.36 | 5.44 | 7.40× |
-| decode B=32, context 256 | 102.15 | 15.87 | 6.38× |
-| **Geometric mean** | | | **7.08×** |
+| Prefill, one 4,096-token prompt | 3,037.235 ms | 424.974 ms | 7.07× |
+| Prefill, eight 512-token prompts | 2,672.327 ms | 358.975 ms | 7.51× |
+| Decode, one sequence, 512-token context | 40.358 ms | 5.440 ms | 7.40× |
+| Decode, 32 sequences, 256-token context | 102.151 ms | 15.869 ms | 6.38× |
 
-Run 40 measured 7.01× and 5.403 ms for the batch-1 decode step, with the same correctness metrics. The previous implementation measured 6.11× and 7.516 ms; these are independent runs, not fixed-clock comparisons.
+The geometric mean across these four scenarios was **7.08×**. Run 40 repeated the same code at **7.01×**, with the same correctness scores. Neither run measures cold-start latency.
 
-## 4. Correctness and validation
+The [timing harness](gdnbench/e2e_bench.py#L143-L191) warms both models, then alternates which runs first. It times 11 pairs per prefill scenario. For decode, it excludes prompt processing and times three rounds of 32 individual steps. The 15.869 ms figure covers one step for all 32 sequences together.
 
-- **Unit tests:** `python -m unittest discover -s submission -p 'test_*.py'` has 21 tests. Four pass on CPU without CUDA/Triton (fallbacks and attention math); the 17 CUDA/Triton tests all pass on T4. They cover reference fallbacks, recurrence equivalence, expanded attention, grouped int8 matvecs (zero rows, scale application, batched fallback), fp16 residual rounding, cache-slice rotation, and every optimised kernel against the fp32 reference outputs and tolerances.
-- **Official full run:** correctness **PASS**. Tie-aware top-1 agreement 0.9994 (one mismatch in 1,712 positions), strict top-1 0.9761, mean KL 5.02e-4, against limits of 0.98 and 1e-2. Every kernel passed all of its correctness cases (10, 11, 10, 11 and 16 cases).
-- **Stress suite:** `submission/rigorous_test.py` compares positions across boundary shapes, input-mutation checks, strided views, dense decay, batches 1–64, prompts 1–4096, 128 captured plus 11 eager decode steps, graph reuse with new tokens, and RoPE-table growth invalidation. On T4 it finished with **0 failures** over 1,961 positions: tie-aware top-1 0.99898, strict 0.98215, mean KL 5.98e-4. The dedicated single-vector cases add 1,280 positions at top-1 0.9992 and mean KL 6.63e-4, including a 256-step continuation.
+For each pair, the evaluator divides baseline time by submission time, then takes the median of those ratios. That’s why dividing 40.358 by 5.440 gives 7.42 rather than the reported 7.40.
 
-## 5. Limits and things I would do next
+## One long scan or eight short ones
 
-- All numbers come from one Tesla T4 and the development set. The hidden test set and final scoring GPU are unseen. SDPA backend selection, int8 thresholds and graph behaviour can differ on other GPUs.
-- The approximations have a measurable accuracy cost: fp16 weights/activations and the int8 copies produce one dev mismatch out of 1,712 positions. This is comfortably inside the limits, but it is not lossless.
-- The int8 copies add about 462 MiB. Prefill attention expands K/V, and the GDN prefill workspaces scale with padded token-heads (bounded by the dispatch threshold).
-- CUDA graphs cover up to 128 repeated steps per key and two cached configurations; returned logits are views of a reusable buffer. Captures that fail fall back to eager decode.
-- The GDN scan is still sequential over chunks, and decode launches many small kernels per layer. A persistent decode megakernel and per-architecture tuning are the natural next steps.
+Each GDN head maintains a 128 × 128 matrix. At each token, the head decays the matrix, uses the key to predict a value, then writes a correction proportional to the prediction error. The query reads the **updated** matrix. Computing the prediction before decay or reading the output before the correction changes what the next layer sees.
 
-## 6. Reproduction and provenance
+The [reference](gdnbench/reference.py) already uses the chunkwise formulation of Yang, Kautz and Hatamizadeh (*Gated Delta Networks*, ICLR 2025). It solves triangular systems in blocks of 64. I used blocks of 16 and split the Triton implementation into two kernels:
 
-Run the full evaluation on a CUDA machine with the Qwen3.5-0.8B weights available:
+1. **Prepare each chunk independently.** Compute how strongly each earlier key influences each later update. Solve for the chunk’s local corrections and the coefficients that will multiply its incoming state.
+2. **Scan in sequence order.** Four programs per head each own 32 value columns. Each program applies the incoming state to the prepared coefficients, emits 16 outputs and updates its columns for the next chunk.
 
-```
+For one 4,096-token sequence, each program makes 256 dependent updates. Eight 512-token sequences expose eight independent chains of 32 updates. Both workloads have the same number of chunks per head across the batch. Their longest dependency chains differ by a factor of eight.
+
+The six full-attention layers also do different amounts of work. One causal sequence of length 4,096 has 8,390,656 allowed query-key pairs per head. Eight sequences of length 512 have 1,050,624 in total. These are logical pair counts, not measured GPU instructions. The two workloads change both attention and recurrence, so I can’t assign the 66 ms difference to either one alone.
+
+### The 128-token case that exposed a rounding problem
+
+In the [dense-decay regression test](submission/test_solution.py#L398-L408), I set `a = −20`, `b = 3`, `A_log = 0` and `dt_bias = 0`. The retention factor is then `exp(−softplus(−20))`, almost one, while the update gate is `sigmoid(3)`, about 0.953. Earlier updates barely fade and new corrections still have nearly full weight. The test compares every output and the final state against the reference.
+
+Within a chunk, let $c_i$ be cumulative log decay, $k_i$ the normalised key and $\beta_i$ the update gate. For $j<i$, the entry $A_{ij}=\beta_i(k_i^\top k_j)\exp(c_i-c_j)$ describes the contribution of update $j$ to prediction $i$. All other entries are zero. Since $A$ is strictly lower triangular with 16 rows, $A^{16}=0$, so
+
+$$
+(I+A)^{-1}=(I-A)(I+A^2)(I+A^4)(I+A^8).
+$$
+
+The identity is exact. My first implementation wasn’t: rounding intermediate powers to FP16 lost too much accuracy in this case. FP32 accumulation cannot recover bits already lost from an input. I changed the [products that build the inverse](submission/solution.py#L439-L442) to IEEE FP32 and left the larger per-token work arrays in FP16.
+
+### Splitting the tile without shrinking the state
+
+A single 128 × 32 FP32 tile caused register spills. Two 64 × 32 fragments still hold 4,096 numbers. The benefit comes from shortening the lifetime of the operands used in each dot product. Both fragments contribute to the same FP32 prediction. Only after subtracting that prediction from the prepared value does the scan round the correction to FP16.
+
+The workspace is a separate cost. For one 4,096-token prompt with 16 heads, the four FP16 arrays of width 128 occupy 64 MiB together. Local attention adds 2 MiB and chunk decay scalars add 16 KiB. These figures describe temporary arrays for one invocation, not peak model memory.
+
+The [dispatcher](submission/solution.py#L539-L585) uses this path for 128-wide FP16 or BF16 heads, at least 64 tokens and at most 400,000 batch × head × token combinations. Six 4,096-token prompts fit (393,216); seven don’t (458,752). The latter use a fused sequential kernel without those work arrays.
+
+## What each kernel changed
+
+All 58 correctness cases passed, including odd shapes and real model activations. The [kernel evaluator](gdnbench/kernel_bench.py#L213-L245) divides median times for each shape and takes the geometric mean across shapes. Unlike the full-model score, these ratios compare individual operations against the FP32 reference computation.
+
+| Kernel | Timed shapes, in order | Speedups in the same order | Mean | Checks |
+|---|---|---|---:|---:|
+| `conv1d_prefill` | 1 × 4,096; 4 × 2,048; 1 × 16,384 | 26.09×; 26.43×; 26.43× | 26.32× | 10/10 |
+| `conv1d_decode` | Batches 1, 32, 256 | 5.14×; 5.84×; 7.99× | 6.21× | 11/11 |
+| `gdn_prefill` | 1 × 4,096; 4 × 2,048; 1 × 16,384 | 3.34×; 3.05×; 3.60× | 3.32× | 10/10 |
+| `gdn_decode` | Batches 1, 32, 256 | 6.27×; 4.94×; 5.05× | 5.39× | 11/11 |
+| `gated_rmsnorm` | 16; 4,096; 65,536; 262,144 rows | 7.53×; 6.05×; 11.30×; 11.45× | 8.76× | 16/16 |
+
+Source: [final architecture notes](submission/docs/kernel-architecture.md). Some individual kernel PDFs record different timings. I used the final notes consistently rather than picking the fastest result for each shape.
+
+**Convolution has two outputs with different rules.** For a three-token prompt `[a, b, c]`, the four-entry cache must contain `[0, a, b, c]`. After decoding `d`, it must contain `[a, b, c, d]`. Those are raw inputs, not convolution results. The final 8 × 256 prefill tile copies the inputs directly. Decode shifts 256 channels together and uses the same updated tile for the FP32 weighted sum and SiLU activation.
+
+**GDN decode has a tighter state tolerance than output tolerance.** The [relative L2 limits](gdnbench/settings.py#L31-L37) are 0.1% for the updated state and 1% for the output. I kept the state in FP32 and fused decay, prediction, correction and readout. Each program owns 64 value columns for the model’s end-to-end batches. The 128-column variant starts at batch 128, so the standalone batch-256 test exercises a path the full-model timing scenarios never use.
+
+**Gated normalisation depends on row count.** One token gives 16 head rows. A 4,096-token prompt gives 65,536. The standalone kernel processes one row per program for the former and eight for the latter. The backbone has a separate variant that reads the gate directly from the packed projection.
+
+## Why the packed row is 8,224 elements wide
+
+A GDN layer projects the same hidden vector four times. I concatenated the weights so one multiplication produces 6,144 query/key/value elements, 2,048 gate elements and two sets of 16 scalars. The convolution only wants the first 6,144 elements. Advancing by 6,144 to find the next token would read the current token’s gate instead. The kernel uses the actual stride of 8,224, avoiding a contiguous copy.
+
+I also combined the full-attention query, key and value projections and the feed-forward gate and up projections. The [residual kernel](submission/solution.py#L199-L212) preserves the FP16 addition before converting the sum to FP32 for normalisation. Moving the conversion ahead of the addition would change the rounding point.
+
+For full attention, prefill temporarily expands keys and values so PyTorch can use its memory-efficient CUTLASS backend on the T4. During decode, four query heads share each key/value head. Grouping those queries lets them read the same cache slice without duplicating it at every step.
+
+## The cost of reading a smaller weight row
+
+At batch one, a single vector gets one use out of each projection weight. I kept a second layout for the vocabulary and feed-forward gate/up matrices. Each 1,024-element row contains 32 groups of 32 signed bytes and one FP32 scale per group. That’s **1,152 bytes per row instead of 2,048**, a 43.75% reduction in the weight representation read by this path. It is not a measurement of total GPU memory traffic.
+
+The [kernel](submission/solution.py#L185-L196) sums each group’s products in FP32 before applying its scale. The [dispatch condition](submission/solution.py#L693-L720) checks for exactly one input vector, not a decode flag. A single last-position vocabulary projection can qualify even after a long prompt. Batched products and embedding lookups retain the FP16 weights, which is why the extra layout increases resident memory.
+
+The previous version took 7.516 ms per batch-one step. Run 40 took 5.403 ms, a 28.1% decrease, with one additional tie-aware disagreement. To isolate the contribution of INT8, I’d alternate the two layouts on the same inputs with identical graph settings, then repeat with only the vocabulary projection quantised. The existing runs compare complete versions.
+
+## Forty ties and one disagreement
+
+Strict agreement was 97.61% across 1,712 development positions. That corresponds to 41 different token IDs. At 40 of those positions, the baseline assigned the same highest BF16 logit to both choices. Only one choice scored below the baseline maximum. The [official comparison](gdnbench/e2e_bench.py#L69-L102) therefore counted **1,711 matches out of 1,712**.
+
+| Evaluation | Positions | Tie-aware agreement | Mean KL divergence, baseline to submission |
+|---|---:|---:|---:|
+| Development set | 1,712 | 99.94% | 0.000502 |
+| Stress suite | 1,961 | 99.898% | 0.000598 |
+| Additional single-vector cases | 1,280 | 99.92% | 0.000663 |
+
+The challenge requires finite logits, at least 98% tie-aware agreement and mean Kullback–Leibler divergence at most 0.01. The evaluator supplies the same next token to both models even when their predictions differ. It measures agreement on a shared history, not the probability of generating identical text.
+
+### Decode step 129
+
+The timing benchmark ends after 32 steps. The [graph stress case](submission/rigorous_test.py#L291) starts two sequences with 19-token prompts and reserves 140 continuation positions. Prefill supplies the first prediction, leaving 139 decode calls. The first 128 can replay captured CUDA graphs. The remaining 11 run eagerly against the state those graphs updated.
+
+This transition matters because replay uses fixed addresses. Each new prompt must refresh the cache contents without replacing the buffers. Each replay also overwrites the previous logits, so callers that retain them must clone the result. Growing the rotary position tables invalidates the graphs. The stress suite reported zero failed checks, which does not mean every token ID matched.
+
+## Reproducing the measurements
+
+The [implementation](submission/solution.py) extends the organisers’ `Qwen35` and `SlotBackbone`. The [reference kernels](gdnbench/reference.py) supply the comparison outputs and CPU fallback. With the Qwen/Qwen3.5-0.8B checkpoint cached locally or `GDN_MODEL_PATH` pointing to it, run these commands from the repository root on CUDA:
+
+```bash
 pip install -r requirements.txt
 python evaluate.py submission
+python -m unittest discover -s submission -p 'test_*.py'
+python submission/rigorous_test.py
 ```
 
-CPU-only checks:
-
-```
-PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s submission -p 'test_*.py'
-```
-
-Files: `submission/solution.py` contains the kernels, helpers and backbone; `submission/test_solution.py` and `submission/rigorous_test.py` are the test suites; `submission/docs/` holds one-page kernel notes and the final presentation; `submission/kaggle_gpu_test/bundle.py` rebuilds the private Kaggle runner with the embedded source.
-
-All kernels, fusions, graph management and quantisation code are original to this submission. Triton provides the kernel language and runtime; PyTorch, cuBLAS and CUTLASS provide GEMMs, SDPA and CUDA graph APIs; the organiser's `Qwen35` and `SlotBackbone` provide model plumbing and `gdnbench.reference` is the correctness oracle and CPU fallback. No packages beyond the handout requirements are used.
+The recorded T4 run passed all 21 unit tests. Four run without CUDA; those four cannot validate the Triton kernels or reproduce the timings. The hidden evaluation set and final scoring GPU remain untested.
